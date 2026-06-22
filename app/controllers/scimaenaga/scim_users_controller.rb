@@ -9,8 +9,7 @@ module Scimaenaga
           params[:filter], Scimaenaga.config.queryable_user_attributes
         )
 
-        users = @company
-                .public_send(Scimaenaga.config.scim_users_scope)
+        users = scim_users_list_scope
                 .where(
                   "#{Scimaenaga.config.scim_users_scope}.#{Scimaenaga.config.scim_users_model
               .connection.quote_column_name(query.attribute)} #{query.operator} ?",
@@ -18,8 +17,7 @@ module Scimaenaga
                 )
                 .order(Scimaenaga.config.scim_users_list_order)
       else
-        users = @company
-                .public_send(Scimaenaga.config.scim_users_scope)
+        users = scim_users_list_scope
                 .order(Scimaenaga.config.scim_users_list_order)
       end
 
@@ -50,6 +48,8 @@ module Scimaenaga
                    .public_send(:users_from_groups)
                    .find_by(find_by_username)
 
+        assert_scim_matchable!(user)
+
         ActiveRecord::Base.transaction do
           is_new_user = (user.present?) ? false : true
           if is_new_user
@@ -77,12 +77,16 @@ module Scimaenaga
       user = @company.public_send(Scimaenaga.config.scim_users_scope).find_by(id: params[:id])
       user ||= @company.public_send(:users_from_groups).find(params[:id])
 
+      assert_scim_matchable!(user)
+
       json_scim_response(object: user)
     end
 
     def put_update
       user = @company.public_send(Scimaenaga.config.scim_users_scope).find_by(id: params[:id])
       user ||= @company.public_send(:users_from_groups).find(params[:id])
+
+      assert_scim_matchable!(user)
 
       ActiveRecord::Base.transaction do
         user.update!(permitted_user_params)
@@ -95,6 +99,8 @@ module Scimaenaga
     def patch_update
       user = @company.public_send(Scimaenaga.config.scim_users_scope).find_by(id: params[:id])
       user ||= @company.public_send(:users_from_groups).find(params[:id])
+
+      assert_scim_matchable!(user)
 
       patch = ScimPatch.new(params, :user)
       ActiveRecord::Base.transaction do
@@ -113,6 +119,8 @@ module Scimaenaga
       user = @company.public_send(Scimaenaga.config.scim_users_scope).find(params[:id])
       raise ActiveRecord::RecordNotFound unless user
 
+      assert_scim_matchable!(user)
+
       begin
         user.public_send(Scimaenaga.config.user_destroy_method)
       rescue NoMethodError => e
@@ -127,6 +135,29 @@ module Scimaenaga
     end
 
     private
+
+      # Base relation used when listing/filtering users. When the user model
+      # defines a `scim_listable` scope, it is applied so the host app can hide
+      # records (e.g. patient accounts) from SCIM discovery. Gem stays generic:
+      # the scope is only merged when the model opts in by defining it.
+      def scim_users_list_scope
+        relation = @company.public_send(Scimaenaga.config.scim_users_scope)
+        model = Scimaenaga.config.scim_users_model
+        return relation unless model.respond_to?(:scim_listable)
+
+        relation.merge(model.scim_listable)
+      end
+
+      # Lets the host app reject matching/operating on an existing record by
+      # raising from `scim_assert_matchable!` (e.g. to refuse provisioning over
+      # a patient account). No-op when the model does not define the hook, so
+      # the gem remains application-agnostic.
+      def assert_scim_matchable!(user)
+        return if user.blank?
+        return unless user.respond_to?(:scim_assert_matchable!)
+
+        user.scim_assert_matchable!
+      end
 
       def permitted_user_params
         Scimaenaga.config.mutable_user_attributes.each.with_object({}) do |attribute, hash|
