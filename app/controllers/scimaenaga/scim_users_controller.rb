@@ -37,16 +37,7 @@ module Scimaenaga
                .create!(permitted_user_params)
       else
         username_key = Scimaenaga.config.queryable_user_attributes[:userName]
-        find_by_username = {}
-        find_by_username[username_key] = permitted_user_params[username_key]
-
-        user = @company
-               .public_send(Scimaenaga.config.scim_users_scope)
-               .find_by(find_by_username)
-
-        user ||= @company
-                   .public_send(:users_from_groups)
-                   .find_by(find_by_username)
+        user = resolve_scim_user(username: permitted_user_params[username_key])
 
         assert_scim_matchable!(user)
 
@@ -74,8 +65,8 @@ module Scimaenaga
     end
 
     def show
-      user = @company.public_send(Scimaenaga.config.scim_users_scope).find_by(id: params[:id])
-      user ||= @company.public_send(:users_from_groups).find(params[:id])
+      user = resolve_scim_user(id: params[:id])
+      raise ActiveRecord::RecordNotFound unless user
 
       assert_scim_matchable!(user)
 
@@ -83,8 +74,8 @@ module Scimaenaga
     end
 
     def put_update
-      user = @company.public_send(Scimaenaga.config.scim_users_scope).find_by(id: params[:id])
-      user ||= @company.public_send(:users_from_groups).find(params[:id])
+      user = resolve_scim_user(id: params[:id])
+      raise ActiveRecord::RecordNotFound unless user
 
       assert_scim_matchable!(user)
 
@@ -97,8 +88,8 @@ module Scimaenaga
     end
 
     def patch_update
-      user = @company.public_send(Scimaenaga.config.scim_users_scope).find_by(id: params[:id])
-      user ||= @company.public_send(:users_from_groups).find(params[:id])
+      user = resolve_scim_user(id: params[:id])
+      raise ActiveRecord::RecordNotFound unless user
 
       assert_scim_matchable!(user)
 
@@ -116,7 +107,7 @@ module Scimaenaga
         raise Scimaenaga::ExceptionHandler::InvalidConfiguration
       end
 
-      user = @company.public_send(Scimaenaga.config.scim_users_scope).find(params[:id])
+      user = resolve_scim_user(id: params[:id])
       raise ActiveRecord::RecordNotFound unless user
 
       assert_scim_matchable!(user)
@@ -157,6 +148,31 @@ module Scimaenaga
         return unless user.respond_to?(:scim_assert_matchable!)
 
         user.scim_assert_matchable!
+      end
+
+      # Resolves the user targeted by a SCIM request (by id, or by userName on
+      # create). Delegates to the model's `scim_resolve` hook when defined so the
+      # host app can broaden matching beyond the default company scope (e.g. find
+      # members whose practices are canceled, or re-adopt an orphaned user) while
+      # still rejecting users that belong to other tenants. Falls back to the
+      # legacy scoped lookup when the model does not opt in. Returns nil when no
+      # user is found; callers raise RecordNotFound as appropriate.
+      def resolve_scim_user(id: nil, username: nil)
+        model = Scimaenaga.config.scim_users_model
+        return model.scim_resolve(@company, id: id, username: username) if model.respond_to?(:scim_resolve)
+
+        conditions =
+          if id.present?
+            { id: id }
+          else
+            { Scimaenaga.config.queryable_user_attributes[:userName] => username }
+          end
+
+        user = @company.public_send(Scimaenaga.config.scim_users_scope).find_by(conditions)
+        if user.nil? && @company.respond_to?(:users_from_groups)
+          user = @company.users_from_groups.find_by(conditions)
+        end
+        user
       end
 
       def permitted_user_params
